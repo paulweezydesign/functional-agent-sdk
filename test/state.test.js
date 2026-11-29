@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createStateMachine } from '../src/core/state.js';
+import { createReducer, createStateMachine } from '../src/core/state.js';
+
+test('dispatch notifies subscribed listeners after committing state and supports unsubscribe', () => {
+  const store = createReducer((state, action) => ({ count: state.count + action.by }), { count: 0 });
+  const seen = [];
+  const unsubscribe = store.subscribe.add((state, action) => {
+    assert.deepEqual(state, store.getState());
+    seen.push([state.count, action]);
+  });
+  const action = { by: 2 };
+  assert.deepEqual(store.dispatch(action), { count: 2 });
+  unsubscribe();
+  store.dispatch({ by: 3 });
+  assert.deepEqual(seen, [[2, action]]);
+  assert.deepEqual(store.getState(), { count: 5 });
+});
 
 test('recovery entries increment attempts until the retry guard rejects another error', () => {
   const machine = createStateMachine({

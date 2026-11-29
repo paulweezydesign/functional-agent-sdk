@@ -8,12 +8,14 @@ export const createTool = ({
   name,
   description,
   parameters,
+  strict,
   execute,
   validate = () => ({ isValid: true }),
 }) => Object.freeze({
   name,
   description,
   parameters: Object.freeze(parameters || {}),
+  ...(strict !== undefined && { strict }),
   validate,
   execute,
   
@@ -22,6 +24,7 @@ export const createTool = ({
     name: newName,
     description,
     parameters,
+    strict,
     execute,
     validate,
   }),
@@ -30,6 +33,7 @@ export const createTool = ({
     name,
     description,
     parameters,
+    strict,
     execute: newExecutor,
     validate,
   }),
@@ -38,6 +42,7 @@ export const createTool = ({
     name,
     description,
     parameters,
+    strict,
     execute,
     validate: newValidator,
   }),
@@ -153,11 +158,15 @@ export const middleware = {
   
   // Timeout middleware
   withTimeout: (ms) => (execute) => async (params) => {
-    const timeout = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('Timeout')), ms)
-    );
-    
-    return Promise.race([execute(params), timeout]);
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Timeout')), ms);
+    });
+    try {
+      return await Promise.race([execute(params), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
   },
 };
 
@@ -234,7 +243,7 @@ export const builtInTools = {
     name: 'transform',
     description: 'Transforms input using a function',
     parameters: {
-      input: { type: 'any', required: true },
+      input: { required: true },
       operation: { type: 'string', required: true },
     },
     execute: async ({ input, operation }) => {
@@ -259,7 +268,8 @@ export const builtInTools = {
 export const fromOpenAISchema = (schema) => createTool({
   name: schema.name,
   description: schema.description,
-  parameters: schema.parameters,
+  parameters: { type: 'object', properties: {}, ...schema.parameters },
+  strict: schema.strict,
   execute: async (params) => {
     // This would be implemented to call the actual function
     return { name: schema.name, params };
@@ -280,18 +290,27 @@ export const fromOpenAISchema = (schema) => createTool({
   },
 });
 
+// Imported tools already carry an object schema. Native tools use a property map.
+const toParameterSchema = (parameters = {}) => {
+  if (parameters.type === 'object') return parameters;
+
+  const required = [];
+  const properties = Object.fromEntries(Object.entries(parameters).map(([name, spec]) => {
+    if (typeof spec?.required !== 'boolean') return [name, spec];
+    const { required: isRequired, ...property } = spec;
+    if (isRequired) required.push(name);
+    return [name, property];
+  }));
+  return { type: 'object', properties, required };
+};
+
 // Utility to convert tools to OpenAI function format
 export const toOpenAIFormat = (tool) => ({
   type: 'function',
   function: {
     name: tool.name,
     description: tool.description,
-    parameters: {
-      type: 'object',
-      properties: tool.parameters,
-      required: Object.entries(tool.parameters || {})
-        .filter(([_, spec]) => spec.required)
-        .map(([key]) => key),
-    },
+    ...(tool.strict !== undefined && { strict: tool.strict }),
+    parameters: toParameterSchema(tool.parameters),
   },
 });

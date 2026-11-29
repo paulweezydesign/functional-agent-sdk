@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createTracer, withToolTracing, withTracing } from '../src/core/tracing.js';
+import { createLogger, createTracer, withToolTracing, withTracing } from '../src/core/tracing.js';
+
+test('debug logging respects both explicit debug and default info thresholds', () => {
+  const records = [];
+  const output = (entry) => records.push(JSON.parse(entry).message);
+  createLogger({ level: 'debug', output }).debug('visible');
+  createLogger({ output }).debug('hidden');
+  assert.deepEqual(records, ['visible']);
+});
 
 async function callAgentAndTool(tracer) {
   const agent = withTracing({ name: 'echo', process: (value) => value }, tracer);

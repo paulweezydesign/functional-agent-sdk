@@ -3,6 +3,8 @@
  * Functional approach to agent handoffs and communication
  */
 
+import { withAgentMiddleware } from './agent.js';
+
 // Handoff result types
 export const HandoffType = Object.freeze({
   CONTINUE: 'continue',
@@ -131,50 +133,42 @@ export const createHandoffChain = (...agents) => {
             timestamp: new Date().toISOString(),
           });
 
-          // Check if result contains a handoff
-          if (result.handoff && isHandoff(result.handoff)) {
-            const handoff = result.handoff;
-            
-            if (isDelegation(handoff)) {
-              // Find the target agent
-              const nextAgent = agentMap.get(handoff.targetAgent);
-              if (!nextAgent) {
-                return {
-                  success: false,
-                  error: `Agent ${handoff.targetAgent} not found`,
-                  history: Object.freeze(history),
-                };
-              }
-              
-              currentAgent = nextAgent;
-              currentMessage = handoff.message || currentMessage;
-              currentContext = { ...currentContext, ...handoff.metadata };
-            } else if (isCompletion(handoff)) {
-              // Chain completed successfully
-              return {
-                success: true,
-                result: handoff.message,
-                history: Object.freeze(history),
-                finalContext: Object.freeze(currentContext),
-              };
-            } else if (isError(handoff)) {
-              // Error occurred
+          currentContext = { ...currentContext, ...result.context };
+          const handoff = result.handoff;
+          if (isDelegation(handoff)) {
+            const nextAgent = agentMap.get(handoff.targetAgent);
+            if (!nextAgent) {
               return {
                 success: false,
-                error: handoff.message,
+                error: `Agent ${handoff.targetAgent} not found`,
                 history: Object.freeze(history),
-                errorMetadata: handoff.metadata,
               };
             }
-          } else {
-            // No handoff, assume completion
+            currentAgent = nextAgent;
+            currentMessage = handoff.message ?? currentMessage;
+            currentContext = { ...currentContext, ...handoff.metadata };
+            continue;
+          }
+          if (isError(handoff)) {
             return {
-              success: true,
-              result: result.messages?.[0]?.content || result,
+              success: false,
+              error: handoff.message,
               history: Object.freeze(history),
-              finalContext: Object.freeze(currentContext),
+              errorMetadata: handoff.metadata,
             };
           }
+
+          // CONTINUE means no delegation. The current agent already processed the input.
+          const messages = Array.isArray(result.messages) ? result.messages : [];
+          const reply = messages.findLast((message) => message?.role === 'assistant' && message.content != null);
+          const continuation = handoff?.type === HandoffType.CONTINUE ? handoff.message : undefined;
+          return {
+            success: true,
+            result: isCompletion(handoff) ? handoff.message
+              : reply?.content ?? continuation ?? messages.at(-1)?.content ?? result,
+            history: Object.freeze(history),
+            finalContext: Object.freeze(currentContext),
+          };
         } catch (error) {
           history.push({
             agent: currentAgent.name,
@@ -210,8 +204,7 @@ export const conditionalHandoff = (conditions) => (message, context) => {
 };
 
 // Handoff middleware - wraps an agent to add handoff capabilities
-export const withHandoffCapability = (agent, handoffLogic) => ({
-  ...agent,
+export const withHandoffCapability = (baseAgent, handoffLogic) => withAgentMiddleware(baseAgent, (agent) => ({
   process: async (messages, context = {}) => {
     const result = await agent.process(messages, context);
     
@@ -224,7 +217,7 @@ export const withHandoffCapability = (agent, handoffLogic) => ({
       handoff,
     };
   },
-});
+}));
 
 // Utility to create a handoff decision function
 export const createHandoffDecision = (rules) => (message, context) => {

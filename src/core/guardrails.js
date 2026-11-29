@@ -3,6 +3,8 @@
  * Functional approach to input/output validation and safety checks
  */
 
+import { withAgentMiddleware } from './agent.js';
+
 // Validation result types
 export const ValidationResult = {
   valid: (value, metadata = {}) => ({
@@ -238,11 +240,60 @@ export const createGuardrail = ({
     }),
 });
 
+const messageText = (message) => {
+  if (typeof message === 'string') return message;
+  const content = message?.content;
+  if (Array.isArray(content)) {
+    const parts = content
+      .map((part) => part?.text ?? part?.refusal)
+      .filter((text) => typeof text === 'string');
+    return parts.length ? parts.join('') : undefined;
+  }
+  return typeof content === 'string' ? content : message?.refusal;
+};
+
+const validateMessages = (messages, validate) => {
+  const failures = [];
+  messages.forEach((message, index) => {
+    const text = messageText(message);
+    if (text == null) return;
+    const result = validate(text);
+    if (!result.isValid) failures.push({ index, result });
+  });
+  return failures;
+};
+
 // Higher-order function to apply guardrails to an agent
-export const withGuardrails = (agent, guardrail) => ({
-  ...agent,
-  process: guardrail.protect(agent.process),
-});
+export const withGuardrails = (agent, guardrail) => withAgentMiddleware(agent, (configured) => ({
+  process: async (messages, ...args) => {
+    const inputs = Array.isArray(messages) ? messages : [messages];
+    const invalidInputs = validateMessages(inputs, guardrail.validateInput);
+    if (invalidInputs.length) {
+      const error = new Error('Input validation failed');
+      error.validationErrors = invalidInputs;
+      throw error;
+    }
+
+    const output = await configured.process(messages, ...args);
+    const transcript = Array.isArray(output?.messages) ? output.messages : [output];
+    const includesHistory = transcript.length >= inputs.length && inputs.every((message, index) => {
+      const returned = transcript[index];
+      return message === returned ||
+        (message?.role === returned?.role && messageText(message) === messageText(returned));
+    });
+    const replies = includesHistory ? transcript.slice(inputs.length) : transcript;
+    // A pass-through agent returns its last input as the answer.
+    const answers = replies.length ? replies : transcript.slice(-1);
+    const invalidOutputs = validateMessages(answers, guardrail.validateOutput);
+    if (invalidOutputs.length) {
+      const error = new Error('Output validation failed');
+      error.validationErrors = invalidOutputs.flatMap(({ result }) => result.errors);
+      error.output = output;
+      throw error;
+    }
+    return output;
+  },
+}));
 
 // Create a guardrail chain - validates through multiple guardrails
 export const createGuardrailChain = (...guardrails) => ({

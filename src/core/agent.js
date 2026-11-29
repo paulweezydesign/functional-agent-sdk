@@ -15,6 +15,40 @@ export const curry = (fn) => (...args) =>
     ? fn(...args) 
     : curry(fn.bind(null, ...args));
 
+// Reapply each middleware layer to the new agent returned by an immutable setter.
+export const withAgentMiddleware = (agent, extend) => {
+  const wrapped = { ...agent, ...extend(agent) };
+  for (const setter of ['withTools', 'withInstructions', 'withModel', 'withTemperature']) {
+    if (typeof agent[setter] === 'function') {
+      wrapped[setter] = (...args) => withAgentMiddleware(agent[setter](...args), extend);
+    }
+  }
+  return wrapped;
+};
+
+// Copy the current agent so setters also retain custom methods on a derived agent.
+const withAgentSetters = (properties) => {
+  const agent = Object.freeze({
+    ...properties,
+    withTools(newTools) {
+      const current = this ?? agent;
+      return withAgentSetters({ ...current, tools: Object.freeze([...current.tools, ...newTools]) });
+    },
+    withInstructions(update) {
+      const current = this ?? agent;
+      const instructions = typeof update === 'function' ? update(current.instructions) : update;
+      return withAgentSetters({ ...current, instructions });
+    },
+    withModel(model) {
+      return withAgentSetters({ ...(this ?? agent), model });
+    },
+    withTemperature(temperature) {
+      return withAgentSetters({ ...(this ?? agent), temperature });
+    },
+  });
+  return agent;
+};
+
 // Agent factory function
 export const createAgent = ({
   name,
@@ -24,64 +58,22 @@ export const createAgent = ({
   temperature = 0.7,
   maxTokens = null,
   responseFormat = null,
-}) => {
-  // Return an immutable agent configuration
-  const agent = Object.freeze({
-    name,
-    instructions,
-    model,
-    tools: Object.freeze([...tools]),
-    temperature,
-    maxTokens,
-    responseFormat,
-    
-    // Pure function to process messages
-    process: async (messages, context = {}) => {
-      // This returns a new result without mutating anything
-      return {
-        agent: name,
-        messages: [...messages],
-        context: { ...context },
-        timestamp: new Date().toISOString(),
-      };
-    },
-    
-    // Create a new agent with updated properties
-    withTools: (newTools) => createAgent({
-      name,
-      instructions,
-      model,
-      tools: [...tools, ...newTools],
-      temperature,
-      maxTokens,
-      responseFormat,
-    }),
-    
-    withInstructions: (newInstructions) => createAgent({
-      name,
-      instructions: typeof newInstructions === 'function' 
-        ? newInstructions(instructions)
-        : newInstructions,
-      model,
-      tools,
-      temperature,
-      maxTokens,
-      responseFormat,
-    }),
-    
-    withModel: (newModel) => createAgent({
-      name,
-      instructions,
-      model: newModel,
-      tools,
-      temperature,
-      maxTokens,
-      responseFormat,
-    }),
-  });
-  
-  return agent;
-};
+}) => withAgentSetters({
+  name,
+  instructions,
+  model,
+  tools: Object.freeze([...tools]),
+  temperature,
+  maxTokens,
+  responseFormat,
+
+  process: async (messages, context = {}) => ({
+    agent: name,
+    messages: [...messages],
+    context: { ...context },
+    timestamp: new Date().toISOString(),
+  }),
+});
 
 // Higher-order function to create specialized agents
 export const createSpecializedAgent = (baseConfig) => (specialization) =>
@@ -129,8 +121,8 @@ export const combineAgents = (...agents) => ({
     
     return {
       results: Object.freeze(results),
-      messages: Object.freeze(messages),
-      context: Object.freeze(context),
+      messages: Object.freeze([...messages]),
+      context: Object.freeze({ ...context }),
     };
   },
 });

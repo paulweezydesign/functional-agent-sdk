@@ -5,6 +5,7 @@
 
 import {
   createAgent,
+  withAgentMiddleware,
   createHandoffChain,
   delegateTo,
   completeHandoff,
@@ -19,7 +20,7 @@ import {
   toolMiddleware,
   createStateMachine,
   pipe,
-  compose,
+  all,
   withOpenAI,
   createOpenAIClient,
 } from '../index.js';
@@ -67,12 +68,12 @@ const workflowChain = createHandoffChain(
 // Example 2: Guardrails for Safe Agent Execution
 const safetyGuardrail = createGuardrail({
   name: 'safety',
-  inputValidator: compose(
+  inputValidator: all(
     validators.required,
     validators.maxLength(1000),
     validators.safeContent
   ),
-  outputValidator: compose(
+  outputValidator: all(
     validators.noPersonalInfo,
     validators.maxLength(2000)
   ),
@@ -250,9 +251,8 @@ const intelligentRouter = createIntelligentRouter([
 ]);
 
 // Example 7: Advanced Agent Composition Pattern
-const createSupervisedAgent = ({ agent, supervisor, reviewThreshold = 0.8 }) => {
-  return {
-    ...agent,
+const createSupervisedAgent = ({ agent: baseAgent, supervisor, reviewThreshold = 0.8 }) => {
+  return withAgentMiddleware(baseAgent, (agent) => ({
     process: async (messages, context) => {
       // First, get the agent's response
       const agentResult = await agent.process(messages, context);
@@ -284,12 +284,11 @@ const createSupervisedAgent = ({ agent, supervisor, reviewThreshold = 0.8 }) => 
       
       return agentResult;
     },
-  };
+  }));
 };
 
 // Example 8: Functional Error Handling and Recovery
-const withErrorRecovery = (fallbackAgent) => (agent) => ({
-  ...agent,
+const withErrorRecovery = (fallbackAgent) => (baseAgent) => withAgentMiddleware(baseAgent, (agent) => ({
   process: async (messages, context) => {
     try {
       return await agent.process(messages, context);
@@ -308,7 +307,7 @@ const withErrorRecovery = (fallbackAgent) => (agent) => ({
       return await fallbackAgent.process(fallbackMessages, context);
     }
   },
-});
+}));
 
 // Example 9: Complete Workflow with All Features
 async function runCompleteWorkflow() {

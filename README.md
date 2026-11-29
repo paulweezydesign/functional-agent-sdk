@@ -136,9 +136,11 @@ const enhancedTool = pipe(
 Functional validation for inputs and outputs:
 
 ```javascript
+import { all, createGuardrail, validators, withGuardrails } from 'functional-openai-agent-sdk';
+
 const guardrail = createGuardrail({
   name: 'safety',
-  inputValidator: compose(
+  inputValidator: all(
     validators.required,
     validators.maxLength(1000),
     validators.safeContent
@@ -252,6 +254,7 @@ See the `/examples` directory for comprehensive examples:
 - `withOpenAI(agent, client)` - Add OpenAI integration
 - `withTracing(agent, tracer)` - Add tracing
 - `withGuardrails(agent, guardrail)` - Add validation
+- `withAgentMiddleware(agent, extend)` - Build custom wrappers. The SDK calls `extend` with the updated agent after each configuration setter.
 - `withRetry(attempts)(agent)` - Add retry logic
 
 ## Philosophy

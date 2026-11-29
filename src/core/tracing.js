@@ -3,6 +3,8 @@
  * Functional approach to tracing and logging agent interactions
  */
 
+import { withAgentMiddleware } from './agent.js';
+
 // Trace event types
 export const TraceEventType = Object.freeze({
   AGENT_START: 'agent_start',
@@ -141,10 +143,10 @@ export const createTracer = (config = {}) => {
 };
 
 // Middleware to add tracing to agents
-export const withTracing = (agent, tracer = createTracer()) => ({
-  ...agent,
-  process: tracer.traced(`agent_${agent.name}`, agent.process),
-});
+export const withTracing = (agent, tracer = createTracer()) =>
+  withAgentMiddleware(agent, (configured) => ({
+    process: tracer.traced(`agent_${configured.name}`, configured.process),
+  }));
 
 // Middleware to add tracing to tools
 export const withToolTracing = (tool, tracer = createTracer()) => ({
@@ -219,7 +221,7 @@ export const createLogger = (config = {}) => {
     error: 3,
   };
   
-  const levelValue = levels[level] || 1;
+  const levelValue = levels[level] ?? levels.info;
   
   const formatters = {
     json: (level, message, data) => JSON.stringify({

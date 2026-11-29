@@ -4,6 +4,8 @@
  */
 
 import OpenAI from 'openai';
+import { withAgentMiddleware } from '../core/agent.js';
+import { toOpenAIFormat } from '../core/tools.js';
 
 // Create OpenAI client factory
 export const createOpenAIClient = (config = {}) => {
@@ -20,20 +22,7 @@ export const createOpenAIExecutor = (client) => async (agent, messages, context 
   const { tools = [], model, temperature, maxTokens, responseFormat } = agent;
   
   // Convert tools to OpenAI format
-  const openaiTools = tools.map(tool => ({
-    type: 'function',
-    function: {
-      name: tool.name,
-      description: tool.description,
-      parameters: {
-        type: 'object',
-        properties: tool.parameters,
-        required: Object.entries(tool.parameters || {})
-          .filter(([_, spec]) => spec.required)
-          .map(([key]) => key),
-      },
-    },
-  }));
+  const openaiTools = tools.map(toOpenAIFormat);
   
   // Build the messages with system prompt
   const systemMessage = {
@@ -109,9 +98,7 @@ const executeToolCalls = async (toolCalls, availableTools) => {
 };
 
 // Create an enhanced agent with OpenAI execution
-export const withOpenAI = (agent, client) => ({
-  ...agent,
-  
+export const withOpenAI = (baseAgent, client) => withAgentMiddleware(baseAgent, (agent) => ({
   process: async (messages, context = {}) => {
     const executor = createOpenAIExecutor(client);
     const result = await executor(agent, messages, context);
@@ -150,27 +137,14 @@ export const withOpenAI = (agent, client) => ({
     
     return response;
   },
-});
+}));
 
 // Streaming support
 export const createStreamingExecutor = (client) => async function* (agent, messages, context = {}) {
   const { tools = [], model, temperature, maxTokens, responseFormat } = agent;
   
   // Convert tools to OpenAI format
-  const openaiTools = tools.map(tool => ({
-    type: 'function',
-    function: {
-      name: tool.name,
-      description: tool.description,
-      parameters: {
-        type: 'object',
-        properties: tool.parameters,
-        required: Object.entries(tool.parameters || {})
-          .filter(([_, spec]) => spec.required)
-          .map(([key]) => key),
-      },
-    },
-  }));
+  const openaiTools = tools.map(toOpenAIFormat);
   
   // Build the messages with system prompt
   const systemMessage = {
@@ -229,7 +203,7 @@ export const createStreamingExecutor = (client) => async function* (agent, messa
       
       yield {
         type: 'tool_calls',
-        toolCalls: [...toolCalls],
+        toolCalls: structuredClone(toolCalls),
       };
     }
   }
@@ -254,15 +228,13 @@ export const createStreamingExecutor = (client) => async function* (agent, messa
 };
 
 // Create a streaming agent
-export const withStreaming = (agent, client) => ({
-  ...agent,
-  
+export const withStreaming = (baseAgent, client) => withAgentMiddleware(baseAgent, (agent) => ({
   stream: async function* (messages, context = {}) {
     const executor = createStreamingExecutor(client);
     
     yield* executor(agent, messages, context);
   },
-});
+}));
 
 // Batch processing for multiple agents
 export const createBatchProcessor = (client) => async (agents, messages, context = {}) => {

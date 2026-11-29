@@ -5,6 +5,7 @@
 
 import {
   createAgent,
+  withAgentMiddleware,
   createOpenAIClient,
   withOpenAI,
   pipe,
@@ -134,18 +135,16 @@ const analyzeTool = {
 const toolChain = createToolChain(preprocessTool, analyzeTool);
 
 // Example 7: Higher-Order Agent Functions
-const withLogging = (agent) => ({
-  ...agent,
+const withLogging = (baseAgent) => withAgentMiddleware(baseAgent, (agent) => ({
   process: async (messages, context) => {
     console.log(`[${agent.name}] Processing ${messages.length} messages`);
     const result = await agent.process(messages, context);
     console.log(`[${agent.name}] Completed processing`);
     return result;
   },
-});
+}));
 
-const withRetry = (maxAttempts = 3) => (agent) => ({
-  ...agent,
+const withRetry = (maxAttempts = 3) => (baseAgent) => withAgentMiddleware(baseAgent, (agent) => ({
   process: async (messages, context) => {
     let lastError;
     for (let i = 0; i < maxAttempts; i++) {
@@ -158,7 +157,7 @@ const withRetry = (maxAttempts = 3) => (agent) => ({
     }
     throw lastError;
   },
-});
+}));
 
 // Compose multiple enhancements
 const robustAgent = pipe(
@@ -195,11 +194,10 @@ const transformAgent = (agent, transformations) =>
 const finalAgent = transformAgent(basicAgent, agentPipeline);
 
 // Example 10: Functional State Management with Agents
-const createStatefulAgent = (agent, initialState = {}) => {
+const createStatefulAgent = (baseAgent, initialState = {}) => {
   let state = initialState;
   
-  return {
-    ...agent,
+  return withAgentMiddleware(baseAgent, (agent) => ({
     getState: () => ({ ...state }),
     setState: (newState) => {
       state = { ...state, ...newState };
@@ -217,7 +215,7 @@ const createStatefulAgent = (agent, initialState = {}) => {
       
       return result;
     },
-  };
+  }));
 };
 
 // Export examples for testing

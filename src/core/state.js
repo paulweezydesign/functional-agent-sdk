@@ -74,6 +74,18 @@ export const createState = (initialState = {}) => {
 // Create a state reducer
 export const createReducer = (reducer, initialState = {}) => {
   let currentState = createState(initialState);
+  const listeners = new Set();
+  const subscribe = {
+    add: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    notify: (state, action) => {
+      for (const listener of listeners) {
+        listener(state, action);
+      }
+    },
+  };
   
   return {
     // Get current state
@@ -83,26 +95,13 @@ export const createReducer = (reducer, initialState = {}) => {
     dispatch: (action) => {
       const newStateData = reducer(currentState.get(), action);
       currentState = createState(newStateData);
-      return currentState.get();
+      const state = currentState.get();
+      subscribe.notify(state, action);
+      return state;
     },
     
     // Subscribe to state changes
-    subscribe: (() => {
-      const listeners = new Set();
-      
-      return {
-        add: (listener) => {
-          listeners.add(listener);
-          return () => listeners.delete(listener);
-        },
-        
-        notify: (state, action) => {
-          for (const listener of listeners) {
-            listener(state, action);
-          }
-        },
-      };
-    })(),
+    subscribe,
   };
 };
 
