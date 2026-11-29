@@ -284,7 +284,10 @@ export const createStateMachine = (config) => {
       // Enter new state
       const newStateConfig = states[nextState];
       if (newStateConfig?.entry) {
-        newStateConfig.entry(currentContext.get(), event);
+        const newContext = newStateConfig.entry(currentContext.get(), event);
+        if (newContext !== undefined) {
+          currentContext = createState(newContext);
+        }
       }
       
       return {

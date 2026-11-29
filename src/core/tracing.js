@@ -77,27 +77,29 @@ export const createTracer = (config = {}) => {
   } = config;
   
   const traces = [];
-  
+
+  // Log a trace event
+  const trace = (event) => {
+    if (!enabled || !filter(event)) return;
+
+    traces.push(event);
+    logger(formatter(event));
+  };
+
   return {
-    // Log a trace event
-    trace: (event) => {
-      if (!enabled || !filter(event)) return;
-      
-      traces.push(event);
-      logger(formatter(event));
-    },
-    
+    trace,
+
     // Create a traced function
     traced: (name, fn) => async (...args) => {
-      const span = createSpan(name, { args });
+      if (!enabled) return fn(...args);
+
       const startEvent = createTraceEvent({
         type: TraceEventType.CUSTOM,
         name: `${name}_start`,
         data: { args },
       });
       
-      traces.push(startEvent);
-      logger(formatter(startEvent));
+      trace(startEvent);
       
       try {
         const result = await fn(...args);
@@ -108,8 +110,7 @@ export const createTracer = (config = {}) => {
           metadata: { duration: Date.now() - startEvent.timestamp },
         });
         
-        traces.push(endEvent);
-        logger(formatter(endEvent));
+        trace(endEvent);
         
         return result;
       } catch (error) {
@@ -120,8 +121,7 @@ export const createTracer = (config = {}) => {
           metadata: { duration: Date.now() - startEvent.timestamp },
         });
         
-        traces.push(errorEvent);
-        logger(formatter(errorEvent));
+        trace(errorEvent);
         
         throw error;
       }
