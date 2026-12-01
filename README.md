@@ -17,13 +17,13 @@ A modern, functional JavaScript implementation of an agent SDK inspired by OpenA
 ## Installation
 
 ```bash
-npm install functional-openai-agent-sdk
+npm install functional-agent-sdk
 ```
 
 ## Quick Start
 
 ```javascript
-import { createAgent, withOpenAI, createOpenAIClient } from 'functional-openai-agent-sdk';
+import { createAgent, withOpenAI, createOpenAIClient } from 'functional-agent-sdk/index.js';
 
 // Create a basic agent
 const agent = createAgent({
@@ -50,7 +50,7 @@ const result = await aiAgent.process([
 Everything in this SDK is built on functional composition:
 
 ```javascript
-import { pipe, compose } from 'functional-openai-agent-sdk';
+import { pipe, compose } from 'functional-agent-sdk/index.js';
 
 // Pipe - left to right composition
 const enhancedAgent = pipe(
@@ -136,7 +136,7 @@ const enhancedTool = pipe(
 Functional validation for inputs and outputs:
 
 ```javascript
-import { all, createGuardrail, validators, withGuardrails } from 'functional-openai-agent-sdk';
+import { all, createGuardrail, validators, withGuardrails } from 'functional-agent-sdk/index.js';
 
 const guardrail = createGuardrail({
   name: 'safety',
@@ -278,4 +278,43 @@ Contributions are welcome! Please ensure:
 
 ## License
 
-MIT
+ISC
+
+## JavaScript / TypeScript primitives
+
+Composable, functional agent primitives with an OpenAI provider.
+These are a separate API from the OpenAI agent SDK above; the package's default
+JavaScript entry point is `src/index.js`, while the TypeScript primitives are
+available from `dist/index.js`.
+
+## Install
+
+```bash
+npm i
+```
+
+Copy `.env.example` to `.env` and set `OPENAI_API_KEY`.
+
+## Build and run example
+
+```bash
+npm run build
+npm run example
+```
+
+## Core ideas
+- Pure functions and middlewares compose via `compose(...)`
+- Providers expose a `generate` function compatible with `createAgent`
+- Tools and memory are opt-in middlewares
+
+## Minimal usage
+```ts
+import { createAgent, send, compose, withSystem, createOpenAIGenerate } from 'functional-agent-sdk/dist/index.js';
+
+const agent = compose(withSystem('You are helpful.'))(
+  createAgent({ modelGenerate: createOpenAIGenerate({ model: 'gpt-4o-mini' }) })
+);
+
+const out = await send(agent, 'Hello');
+console.log(out.messages.at(-1)?.content);
+```

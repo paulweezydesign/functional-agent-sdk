@@ -1,21 +1,32 @@
 {
-  "name": "functional-openai-agent-sdk",
+  "name": "functional-agent-sdk",
   "version": "1.0.0",
   "type": "module",
-  "main": "index.js",
+  "main": "src/index.js",
   "scripts": {
     "test": "node --test",
-    "dev": "node --watch index.js"
+    "test:vitest": "vitest run",
+    "build": "tsc -p tsconfig.json",
+    "dev": "node -r dotenv/config --watch dist/examples/basic.js",
+    "example": "node -r dotenv/config dist/examples/basic.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
   },
-  "keywords": ["openai", "agents", "functional", "sdk", "composable"],
+  "keywords": ["openai", "agent", "functional", "sdk"],
   "author": "",
-  "license": "MIT",
+  "license": "ISC",
   "description": "A functional JavaScript implementation of an agent SDK inspired by OpenAI's design",
   "dependencies": {
-    "openai": "^4.52.0"
+    "dotenv": "^17.2.1",
+    "nanoid": "^5.1.5",
+    "openai": "^5.12.2",
+    "pino": "^9.9.0",
+    "zod": "^3.25.76"
   },
   "devDependencies": {
-    "@types/node": "^20.14.0"
+    "@types/node": "^24.2.1",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.9.2",
+    "vitest": "^3.2.4"
   },
   "engines": {
     "node": ">=18.0.0"
