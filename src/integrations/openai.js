@@ -5,7 +5,8 @@
 
 import OpenAI from 'openai';
 import { withAgentMiddleware } from '../core/agent.js';
-import { toOpenAIFormat } from '../core/tools.js';
+import { assertCanStream } from '../core/guardrails.js';
+import { executeValidatedTool, toOpenAIFormat } from '../core/tools.js';
 
 // Create OpenAI client factory
 export const createOpenAIClient = (config = {}) => {
@@ -17,37 +18,33 @@ export const createOpenAIClient = (config = {}) => {
   return client;
 };
 
-// Create an OpenAI-powered agent executor
-export const createOpenAIExecutor = (client) => async (agent, messages, context = {}) => {
+const completionRequest = (agent, messages) => {
   const { tools = [], model, temperature, maxTokens, responseFormat } = agent;
   
   // Convert tools to OpenAI format
   const openaiTools = tools.map(toOpenAIFormat);
   
-  // Build the messages with system prompt
-  const systemMessage = {
-    role: 'system',
-    content: agent.instructions,
-  };
-  
-  const allMessages = [systemMessage, ...messages];
-  
-  // Make the API call
-  const completion = await client.chat.completions.create({
+  return {
     model,
-    messages: allMessages,
+    messages: agent.instructions == null ? [...messages] : [{ role: 'system', content: agent.instructions }, ...messages],
     temperature,
     max_tokens: maxTokens,
     response_format: responseFormat,
     tools: openaiTools.length > 0 ? openaiTools : undefined,
     tool_choice: openaiTools.length > 0 ? 'auto' : undefined,
-  });
-  
+  };
+};
+
+const completeTurn = async (client, agent, messages, allowToolCalls = true) => {
+  const request = completionRequest(agent, messages);
+  if (!allowToolCalls && request.tools) request.tool_choice = 'none';
+  const completion = await client.chat.completions.create(request);
   const message = completion.choices[0].message;
   
   // Handle tool calls if any
-  if (message.tool_calls) {
-    const toolResults = await executeToolCalls(message.tool_calls, tools);
+  if (message.tool_calls?.length) {
+    if (!allowToolCalls) throw new Error('Tool round limit reached');
+    const toolResults = await executeToolCalls(message.tool_calls, agent.tools ?? []);
     
     return {
       message,
@@ -61,6 +58,8 @@ export const createOpenAIExecutor = (client) => async (agent, messages, context 
     usage: completion.usage,
   };
 };
+
+export const createOpenAIExecutor = (client) => (agent, messages) => completeTurn(client, agent, messages);
 
 // Execute tool calls
 const executeToolCalls = async (toolCalls, availableTools) => {
@@ -80,7 +79,10 @@ const executeToolCalls = async (toolCalls, availableTools) => {
     
     try {
       const args = JSON.parse(toolCall.function.arguments);
-      const result = await tool.execute(args);
+      if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+        throw new TypeError('Invalid parameters: expected an object');
+      }
+      const result = await executeValidatedTool(tool, args);
       
       results.push({
         toolCallId: toolCall.id,
@@ -89,7 +91,7 @@ const executeToolCalls = async (toolCalls, availableTools) => {
     } catch (error) {
       results.push({
         toolCallId: toolCall.id,
-        error: error.message,
+        error: error?.message || String(error),
       });
     }
   }
@@ -97,74 +99,64 @@ const executeToolCalls = async (toolCalls, availableTools) => {
   return results;
 };
 
-// Create an enhanced agent with OpenAI execution
-export const withOpenAI = (baseAgent, client) => withAgentMiddleware(baseAgent, (agent) => ({
-  process: async (messages, context = {}) => {
-    const executor = createOpenAIExecutor(client);
-    const result = await executor(agent, messages, context);
-    
-    // Build response
-    const response = {
-      agent: agent.name,
-      messages: [...messages, result.message],
-      toolResults: result.toolResults,
-      usage: result.usage,
-      context: { ...context },
-      timestamp: new Date().toISOString(),
-    };
-    
-    // If there were tool calls, we need to send the results back
-    if (result.toolResults && result.toolResults.length > 0) {
-      const toolMessages = result.toolResults.map(tr => ({
-        role: 'tool',
-        tool_call_id: tr.toolCallId,
-        content: tr.error || JSON.stringify(tr.result),
-      }));
-      
-      // Make another call with tool results
-      const followUp = await executor(agent, [...messages, result.message, ...toolMessages], context);
-      
-      return {
-        ...response,
-        messages: [...response.messages, ...toolMessages, followUp.message],
-        usage: {
-          prompt_tokens: (result.usage?.prompt_tokens || 0) + (followUp.usage?.prompt_tokens || 0),
-          completion_tokens: (result.usage?.completion_tokens || 0) + (followUp.usage?.completion_tokens || 0),
-          total_tokens: (result.usage?.total_tokens || 0) + (followUp.usage?.total_tokens || 0),
-        },
-      };
+const toolMessage = ({ toolCallId, error, result }) => {
+  let content = error;
+  if (content == null) {
+    try {
+      content = JSON.stringify(result) ?? 'null';
+    } catch {
+      content = 'Tool result could not be serialized';
     }
-    
-    return response;
-  },
-}));
+  }
+  return { role: 'tool', tool_call_id: toolCallId, content };
+};
+
+const addUsage = (total, usage) => {
+  if (!total) return usage;
+  if (!usage) return total;
+  // The API also reports token counters nested under prompt/completion details.
+  return Object.fromEntries(Object.entries({ ...total, ...usage }).map(([key, value]) => {
+    if (typeof usage[key] === 'number') return [key, (total[key] ?? 0) + usage[key]];
+    if (usage[key] && typeof usage[key] === 'object') return [key, addUsage(total[key], usage[key])];
+    return [key, value ?? total[key]];
+  }));
+};
+
+// Execute bounded tool rounds, keeping each assistant call next to its tool results.
+export const withOpenAI = (baseAgent, client, { maxToolRounds = 8 } = {}) => {
+  if (!Number.isSafeInteger(maxToolRounds) || maxToolRounds < 0) {
+    throw new RangeError('maxToolRounds must be a nonnegative integer');
+  }
+  return withAgentMiddleware(baseAgent, (agent) => ({
+    process: async (messages, context = {}) => {
+      const transcript = [...messages];
+      const toolResults = [];
+      let usage;
+      for (let round = 0; ; round++) {
+        const turn = await completeTurn(client, agent, transcript, round < maxToolRounds);
+        transcript.push(turn.message);
+        usage = addUsage(usage, turn.usage);
+        if (!turn.toolResults?.length) break;
+        toolResults.push(...turn.toolResults);
+        transcript.push(...turn.toolResults.map(toolMessage));
+      }
+      return {
+        agent: agent.name,
+        messages: transcript,
+        toolResults: toolResults.length ? toolResults : undefined,
+        usage,
+        context: { ...context },
+        timestamp: new Date().toISOString(),
+      };
+    },
+  }));
+};
 
 // Streaming support
 export const createStreamingExecutor = (client) => async function* (agent, messages, context = {}) {
-  const { tools = [], model, temperature, maxTokens, responseFormat } = agent;
-  
-  // Convert tools to OpenAI format
-  const openaiTools = tools.map(toOpenAIFormat);
-  
-  // Build the messages with system prompt
-  const systemMessage = {
-    role: 'system',
-    content: agent.instructions,
-  };
-  
-  const allMessages = [systemMessage, ...messages];
-  
-  // Create the stream
-  const stream = await client.chat.completions.create({
-    model,
-    messages: allMessages,
-    temperature,
-    max_tokens: maxTokens,
-    response_format: responseFormat,
-    tools: openaiTools.length > 0 ? openaiTools : undefined,
-    tool_choice: openaiTools.length > 0 ? 'auto' : undefined,
-    stream: true,
-  });
+  assertCanStream(agent);
+  const { tools = [] } = agent;
+  const stream = await client.chat.completions.create({ ...completionRequest(agent, messages), stream: true });
   
   // Process the stream
   let content = '';
@@ -228,13 +220,12 @@ export const createStreamingExecutor = (client) => async function* (agent, messa
 };
 
 // Create a streaming agent
-export const withStreaming = (baseAgent, client) => withAgentMiddleware(baseAgent, (agent) => ({
-  stream: async function* (messages, context = {}) {
-    const executor = createStreamingExecutor(client);
-    
-    yield* executor(agent, messages, context);
-  },
-}));
+export const withStreaming = (baseAgent, client) => {
+  assertCanStream(baseAgent);
+  return withAgentMiddleware(baseAgent, (agent) => ({
+    stream: (messages, context = {}) => createStreamingExecutor(client)(agent, messages, context),
+  }));
+};
 
 // Batch processing for multiple agents
 export const createBatchProcessor = (client) => async (agents, messages, context = {}) => {

@@ -18,7 +18,7 @@ export const curry = (fn) => (...args) =>
 // Reapply each middleware layer to the new agent returned by an immutable setter.
 export const withAgentMiddleware = (agent, extend) => {
   const wrapped = { ...agent, ...extend(agent) };
-  for (const setter of ['withTools', 'withInstructions', 'withModel', 'withTemperature']) {
+  for (const setter of ['withName', 'withTools', 'withInstructions', 'withModel', 'withTemperature']) {
     if (typeof agent[setter] === 'function') {
       wrapped[setter] = (...args) => withAgentMiddleware(agent[setter](...args), extend);
     }
@@ -28,22 +28,37 @@ export const withAgentMiddleware = (agent, extend) => {
 
 // Copy the current agent so setters also retain custom methods on a derived agent.
 const withAgentSetters = (properties) => {
+  const defaultProcess = async (messages, context = {}) => ({
+    agent: properties.name,
+    messages: [...messages],
+    context: { ...context },
+    timestamp: new Date().toISOString(),
+  });
+  const derive = (current, changes) => {
+    const { process, ...configuration } = current;
+    if (process !== defaultProcess) configuration.process = process;
+    return withAgentSetters({ ...configuration, ...changes });
+  };
   const agent = Object.freeze({
+    process: defaultProcess,
     ...properties,
+    withName(name) {
+      return derive(this ?? agent, { name });
+    },
     withTools(newTools) {
       const current = this ?? agent;
-      return withAgentSetters({ ...current, tools: Object.freeze([...current.tools, ...newTools]) });
+      return derive(current, { tools: Object.freeze([...current.tools, ...newTools]) });
     },
     withInstructions(update) {
       const current = this ?? agent;
       const instructions = typeof update === 'function' ? update(current.instructions) : update;
-      return withAgentSetters({ ...current, instructions });
+      return derive(current, { instructions });
     },
     withModel(model) {
-      return withAgentSetters({ ...(this ?? agent), model });
+      return derive(this ?? agent, { model });
     },
     withTemperature(temperature) {
-      return withAgentSetters({ ...(this ?? agent), temperature });
+      return derive(this ?? agent, { temperature });
     },
   });
   return agent;
@@ -66,13 +81,6 @@ export const createAgent = ({
   temperature,
   maxTokens,
   responseFormat,
-
-  process: async (messages, context = {}) => ({
-    agent: name,
-    messages: [...messages],
-    context: { ...context },
-    timestamp: new Date().toISOString(),
-  }),
 });
 
 // Higher-order function to create specialized agents
@@ -157,15 +165,15 @@ export const fromTemplate = (template) => {
 export const agentLens = {
   name: {
     get: (agent) => agent.name,
-    set: (value) => (agent) => createAgent({ ...agent, name: value }),
+    set: (value) => (agent) => agent.withName(value),
   },
   instructions: {
     get: (agent) => agent.instructions,
-    set: (value) => (agent) => createAgent({ ...agent, instructions: value }),
+    set: (value) => (agent) => agent.withInstructions(value),
   },
   temperature: {
     get: (agent) => agent.temperature,
-    set: (value) => (agent) => createAgent({ ...agent, temperature: value }),
+    set: (value) => (agent) => agent.withTemperature(value),
   },
 };
 

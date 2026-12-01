@@ -48,12 +48,28 @@ export const createTool = ({
   }),
 });
 
+const checkToolArguments = async (tool, params) => {
+  const required = toParameterSchema(tool.parameters).required ?? [];
+  const missing = required.filter((key) => params == null || !Object.hasOwn(params, key));
+  if (missing.length) throw new Error(`Invalid parameters: missing ${missing.join(', ')}`);
+  if (typeof tool.validate === 'function') {
+    const validation = await tool.validate(params);
+    if (!validation?.isValid) throw new Error(`Invalid parameters: ${validation?.errors?.join(', ') ?? tool.name}`);
+  }
+};
+
+export const executeValidatedTool = async (tool, params) => {
+  await checkToolArguments(tool, params);
+  return tool.execute(params);
+};
+
 // Tool combinator - creates a tool that executes multiple tools
 export const combineTool = (...tools) => createTool({
   name: `combined_${tools.map(t => t.name).join('_')}`,
   description: `Executes tools: ${tools.map(t => t.name).join(', ')}`,
-  parameters: tools.reduce((acc, tool) => ({ ...acc, ...tool.parameters }), {}),
+  parameters: composeParameters(tools),
   execute: async (params) => {
+    for (const tool of tools) await checkToolArguments(tool, params);
     const results = [];
     for (const tool of tools) {
       const result = await tool.execute(params);
@@ -67,8 +83,9 @@ export const combineTool = (...tools) => createTool({
 export const parallelTool = (...tools) => createTool({
   name: `parallel_${tools.map(t => t.name).join('_')}`,
   description: `Executes tools in parallel: ${tools.map(t => t.name).join(', ')}`,
-  parameters: tools.reduce((acc, tool) => ({ ...acc, ...tool.parameters }), {}),
+  parameters: composeParameters(tools),
   execute: async (params) => {
+    for (const tool of tools) await checkToolArguments(tool, params);
     const results = await Promise.all(
       tools.map(async (tool) => ({
         tool: tool.name,
@@ -83,14 +100,16 @@ export const parallelTool = (...tools) => createTool({
 export const conditionalTool = (condition, toolIfTrue, toolIfFalse = null) => createTool({
   name: `conditional_${toolIfTrue.name}`,
   description: `Conditionally executes ${toolIfTrue.name}`,
-  parameters: { ...toolIfTrue.parameters, ...(toolIfFalse?.parameters || {}) },
+  parameters: typeof condition === 'function'
+    ? composeParameters([toolIfTrue, toolIfFalse], true)
+    : toParameterSchema((condition ? toolIfTrue : toolIfFalse)?.parameters),
   execute: async (params) => {
     const shouldExecute = typeof condition === 'function' ? condition(params) : condition;
     
     if (shouldExecute) {
-      return await toolIfTrue.execute(params);
+      return executeValidatedTool(toolIfTrue, params);
     } else if (toolIfFalse) {
-      return await toolIfFalse.execute(params);
+      return executeValidatedTool(toolIfFalse, params);
     }
     
     return null;
@@ -138,19 +157,23 @@ export const middleware = {
   },
   
   // Caching middleware
-  withCache: (ttl = 60000) => {
+  withCache: (ttl = 60000) => (execute) => {
     const cache = new Map();
     
-    return (execute) => async (params) => {
+    return async (params) => {
       const key = JSON.stringify(params);
       const cached = cache.get(key);
       
-      if (cached && Date.now() - cached.timestamp < ttl) {
+      if (cached && Date.now() < cached.expiresAt) {
         return cached.result;
       }
       
       const result = await execute(params);
-      cache.set(key, { result, timestamp: Date.now() });
+      const now = Date.now();
+      for (const [oldKey, entry] of cache) {
+        if (entry.expiresAt <= now) cache.delete(oldKey);
+      }
+      cache.set(key, { result, expiresAt: now + ttl });
       
       return result;
     };
@@ -195,12 +218,7 @@ export const createToolRegistry = (initialTools = []) => {
         throw new Error(`Tool ${name} not found`);
       }
       
-      const validation = tool.validate(params);
-      if (!validation.isValid) {
-        throw new Error(`Invalid parameters: ${validation.errors?.join(', ')}`);
-      }
-      
-      return await tool.execute(params);
+      return executeValidatedTool(tool, params);
     },
     
     // Create a subset registry
@@ -277,7 +295,7 @@ export const fromOpenAISchema = (schema) => createTool({
   validate: (params) => {
     // Basic validation based on schema
     const required = schema.parameters?.required || [];
-    const missing = required.filter(key => !(key in params));
+    const missing = required.filter(key => params == null || !Object.hasOwn(params, key));
     
     if (missing.length > 0) {
       return {
@@ -304,6 +322,77 @@ const toParameterSchema = (parameters = {}) => {
   return { type: 'object', properties, required };
 };
 
+function composeParameters(tools, alternatives = false) {
+  const schemas = tools.map((tool) => toParameterSchema(tool?.parameters));
+  if (schemas.length === 1) return schemas[0];
+
+  const properties = new Map();
+  const definitions = new Map();
+  const constraints = [];
+  for (const schema of schemas) {
+    const { type, properties: fields = {}, required, additionalProperties, $defs, ...rest } = schema;
+    for (const [name, field] of Object.entries(fields)) {
+      const previous = properties.get(name);
+      properties.set(name, previous === undefined || JSON.stringify(previous) === JSON.stringify(field)
+        ? field : { [alternatives ? 'anyOf' : 'allOf']: [previous, field] });
+    }
+    for (const [name, definition] of Object.entries($defs ?? {})) {
+      if (definitions.has(name) && JSON.stringify(definitions.get(name)) !== JSON.stringify(definition)) {
+        throw new TypeError(`Conflicting tool schema definition: ${name}`);
+      }
+      definitions.set(name, definition);
+    }
+    if (alternatives) constraints.push({ ...rest, properties: fields, required: required ?? [] });
+    else if (Object.keys(rest).length) constraints.push(rest);
+  }
+  const required = [...new Set(schemas.flatMap((schema) => schema.required ?? []))];
+  return {
+    type: 'object',
+    properties: Object.fromEntries(properties),
+    required: alternatives ? required.filter((key) => schemas.every((s) => s.required?.includes(key))) : required,
+    ...(constraints.length > 0 && { [alternatives ? 'anyOf' : 'allOf']: constraints }),
+    ...(definitions.size > 0 && { $defs: Object.fromEntries(definitions) }),
+    ...(schemas.length > 0 && schemas.every((s) => s.additionalProperties === false) && { additionalProperties: false }),
+  };
+}
+
+function strictSchema(schema, root = false) {
+  if (!schema || typeof schema !== 'object' || (!schema.type && !schema.$ref && !schema.anyOf)) {
+    throw new TypeError('Strict tool parameters require typed schemas, references or anyOf alternatives');
+  }
+  if (root && (schema.type !== 'object' || schema.anyOf)) {
+    throw new TypeError('Strict tool parameters require a root object without anyOf');
+  }
+  const types = schema.type === undefined ? [] : [schema.type].flat();
+  if (types.some((type) => !['string', 'number', 'integer', 'boolean', 'object', 'array', 'null'].includes(type))) {
+    throw new TypeError('Unsupported type in strict tool parameters');
+  }
+  if (['allOf', 'oneOf', 'not', 'if', 'then', 'else', 'dependentRequired', 'dependentSchemas', 'patternProperties']
+    .some((key) => key in schema)) {
+    throw new TypeError('Unsupported constraint in strict tool parameters');
+  }
+  const result = { ...schema };
+  if (schema.anyOf) result.anyOf = schema.anyOf.map((choice) => strictSchema(choice));
+  if (schema.$defs) result.$defs = Object.fromEntries(Object.entries(schema.$defs)
+    .map(([key, definition]) => [key, strictSchema(definition)]));
+  if (types.includes('array')) result.items = strictSchema(schema.items);
+  if (types.includes('object')) {
+    if (schema.additionalProperties) {
+      throw new TypeError('Strict tool parameters cannot include dynamic object keys');
+    }
+    const nativeFields = toParameterSchema(schema.properties ?? {});
+    const required = new Set([...(schema.required ?? []), ...nativeFields.required]);
+    const fields = Object.entries(nativeFields.properties);
+    result.properties = Object.fromEntries(fields.map(([key, property]) => {
+      const field = strictSchema(property);
+      return [key, required.has(key) ? field : { anyOf: [field, { type: 'null' }] }];
+    }));
+    result.required = fields.map(([key]) => key);
+    result.additionalProperties = false;
+  }
+  return result;
+}
+
 // Utility to convert tools to OpenAI function format
 export const toOpenAIFormat = (tool) => ({
   type: 'function',
@@ -311,6 +400,6 @@ export const toOpenAIFormat = (tool) => ({
     name: tool.name,
     description: tool.description,
     ...(tool.strict !== undefined && { strict: tool.strict }),
-    parameters: toParameterSchema(tool.parameters),
+    parameters: tool.strict ? strictSchema(toParameterSchema(tool.parameters), true) : toParameterSchema(tool.parameters),
   },
 });

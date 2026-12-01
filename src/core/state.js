@@ -3,6 +3,28 @@
  * Functional approach to immutable state management
  */
 
+const pathKeys = (path) => {
+  const keys = Array.isArray(path) ? [...path] : path.split('.');
+  for (const key of keys) {
+    if ((typeof key !== 'string' && typeof key !== 'number') ||
+        key === '__proto__' || key === 'prototype' || key === 'constructor') {
+      throw new TypeError('Invalid state path segment');
+    }
+  }
+  return keys;
+};
+
+const setPath = (source, keys, value) => {
+  const copy = structuredClone(source);
+  let current = copy;
+  for (const key of keys.slice(0, -1)) {
+    if (!Object.hasOwn(current, key)) current[key] = {};
+    current = current[key];
+  }
+  current[keys.at(-1)] = value;
+  return copy;
+};
+
 // Create an immutable state container
 export const createState = (initialState = {}) => {
   const state = structuredClone ? structuredClone(initialState) : JSON.parse(JSON.stringify(initialState));
@@ -18,22 +40,7 @@ export const createState = (initialState = {}) => {
     },
     
     // Update a nested property using a path
-    setIn: (path, value) => {
-      const pathArray = Array.isArray(path) ? path : path.split('.');
-      const newState = structuredClone ? structuredClone(state) : JSON.parse(JSON.stringify(state));
-      
-      let current = newState;
-      for (let i = 0; i < pathArray.length - 1; i++) {
-        const key = pathArray[i];
-        if (!(key in current)) {
-          current[key] = {};
-        }
-        current = current[key];
-      }
-      
-      current[pathArray[pathArray.length - 1]] = value;
-      return createState(newState);
-    },
+    setIn: (path, value) => createState(setPath(state, pathKeys(path), value)),
     
     // Get a nested property using a path
     getIn: (path, defaultValue = undefined) => {
@@ -41,13 +48,13 @@ export const createState = (initialState = {}) => {
       let current = state;
       
       for (const key of pathArray) {
-        if (current == null || !(key in current)) {
+        if (current == null || !Object.hasOwn(current, key)) {
           return defaultValue;
         }
         current = current[key];
       }
       
-      return current;
+      return structuredClone(current);
     },
     
     // Merge deep updates
@@ -130,32 +137,18 @@ export const lenses = {
   
   // Path lens
   path: (path) => {
-    const pathArray = Array.isArray(path) ? path : path.split('.');
+    const pathArray = pathKeys(path);
     
     return createLens(
       (obj) => {
         let current = obj;
         for (const key of pathArray) {
-          if (current == null) return undefined;
+          if (current == null || !Object.hasOwn(current, key)) return undefined;
           current = current[key];
         }
         return current;
       },
-      (value) => (obj) => {
-        const newObj = structuredClone ? structuredClone(obj) : JSON.parse(JSON.stringify(obj));
-        let current = newObj;
-        
-        for (let i = 0; i < pathArray.length - 1; i++) {
-          const key = pathArray[i];
-          if (!(key in current)) {
-            current[key] = {};
-          }
-          current = current[key];
-        }
-        
-        current[pathArray[pathArray.length - 1]] = value;
-        return newObj;
-      }
+      (value) => (obj) => setPath(obj, pathArray, value)
     );
   },
   
@@ -234,6 +227,11 @@ export const createStateMachine = (config) => {
   const { initial, states, context = {} } = config;
   let currentState = initial;
   let currentContext = createState(context);
+  const allowedTransition = (event) => {
+    const transition = states[currentState]?.on?.[event.type];
+    if (transition?.guard && !transition.guard(currentContext.get(), event)) return null;
+    return transition;
+  };
   
   return {
     // Get current state and context
@@ -249,7 +247,7 @@ export const createStateMachine = (config) => {
         throw new Error(`Unknown state: ${currentState}`);
       }
       
-      const transition = stateConfig.on?.[event.type];
+      const transition = allowedTransition(event);
       if (!transition) {
         return null; // No transition for this event
       }
@@ -263,13 +261,8 @@ export const createStateMachine = (config) => {
       if (transition.actions) {
         for (const action of transition.actions) {
           const newContext = action(currentContext.get(), event);
-          currentContext = createState(newContext);
+          if (newContext !== undefined) currentContext = createState(newContext);
         }
-      }
-      
-      // Guard check
-      if (transition.guard && !transition.guard(currentContext.get(), event)) {
-        return null;
       }
       
       // Exit current state
@@ -296,10 +289,7 @@ export const createStateMachine = (config) => {
     },
     
     // Check if can transition
-    can: (event) => {
-      const stateConfig = states[currentState];
-      return stateConfig?.on?.[event.type] != null;
-    },
+    can: (event) => Boolean(allowedTransition(event)),
   };
 };
 

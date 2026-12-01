@@ -11,6 +11,7 @@ import {
   pipe,
   compose,
 } from '../index.js';
+import { evaluateArithmetic } from './arithmetic.js';
 
 // Example 1: Basic Agent Creation
 const basicAgent = createAgent({
@@ -34,9 +35,8 @@ const enhancedAgent = pipe(
         expression: { type: 'string', required: true },
       },
       execute: async ({ expression }) => {
-        // Safe eval for demo purposes
         try {
-          return eval(expression);
+          return evaluateArithmetic(expression);
         } catch (error) {
           return `Error: ${error.message}`;
         }

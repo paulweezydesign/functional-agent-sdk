@@ -50,22 +50,29 @@ const result = await aiAgent.process([
 Everything in this SDK is built on functional composition:
 
 ```javascript
-import { pipe, compose } from 'functional-agent-sdk/index.js';
+import {
+  builtInTools, compose, createAgent, createGuardrail, createTracer, pipe,
+  validators, withGuardrails, withTracing,
+} from 'functional-agent-sdk/index.js';
+
+const baseAgent = createAgent({ name: 'Assistant' });
+const tracer = createTracer();
+const safetyRules = createGuardrail({ inputValidator: validators.safeContent });
 
 // Pipe - left to right composition
 const enhancedAgent = pipe(
   (agent) => agent.withTemperature(0.5),
   (agent) => agent.withModel('gpt-4-turbo'),
-  (agent) => withLogging(agent),
-  (agent) => withRetry(3)(agent)
+  (agent) => withTracing(agent, tracer)
 )(baseAgent);
 
 // Compose - right to left composition
 const agentFactory = compose(
-  withGuardrails(safetyRules),
-  withTracing(tracer),
-  withTools(toolRegistry)
+  (agent) => withGuardrails(agent, safetyRules),
+  (agent) => withTracing(agent, tracer),
+  (agent) => agent.withTools([builtInTools.echo])
 );
+const guardedAgent = agentFactory(baseAgent);
 ```
 
 ### 2. Immutable Updates
@@ -151,6 +158,8 @@ const guardrail = createGuardrail({
 const safeAgent = withGuardrails(agent, guardrail);
 ```
 
+Use `process()` for guarded agents. Whole-response validators need the complete reply before delivery, so combining `withGuardrails` and `withStreaming` throws in either order. A `createRateLimiter(maxCalls, windowMs)` instance shares one quota across the agents using it and counts one invocation regardless of conversation length.
+
 ### 6. Handoffs
 
 Delegate work between agents:
@@ -173,6 +182,8 @@ const handoffChain = createHandoffChain(
   creativeAgent
 );
 ```
+
+Chains allow 16 delegations by default. Pass `{ maxHandoffs: n }` as the third argument to `handoffChain.process(message, context, options)` to change the limit. Exceeding it returns a failed result with the collected history.
 
 ### 7. State Management
 
@@ -210,7 +221,7 @@ const workflow = createWorkflowBuilder()
   .addGuardrail(inputValidation)
   .addAgent(triageAgent)
   .addTransform(addTimestamp)
-  .addAgent(specialistAgent, (ctx) => ctx.needsSpecialist)
+  .addAgent(specialistAgent, (_, ctx) => ctx.needsSpecialist)
   .build();
 ```
 
@@ -251,11 +262,12 @@ See the `/examples` directory for comprehensive examples:
 
 ### Middleware Functions
 
-- `withOpenAI(agent, client)` - Add OpenAI integration
+- `withOpenAI(agent, client, { maxToolRounds })` - Add OpenAI integration. The default allows eight tool rounds and one final answer request. A further tool request raises an error before execution.
 - `withTracing(agent, tracer)` - Add tracing
 - `withGuardrails(agent, guardrail)` - Add validation
 - `withAgentMiddleware(agent, extend)` - Build custom wrappers. The SDK calls `extend` with the updated agent after each configuration setter.
-- `withRetry(attempts)(agent)` - Add retry logic
+
+An explicit `createTracer({ maxTraces })` retains the most recent events, up to 1,000 by default. Set `maxTraces` to zero for logging only. The private tracers used by the agent and tool wrappers use that logging-only mode.
 
 ## Philosophy
 

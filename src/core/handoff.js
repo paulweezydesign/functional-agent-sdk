@@ -72,20 +72,15 @@ export const errorHandoff = (error, metadata = {}) =>
 
 // Handoff router - determines which agent should handle a message
 export const createRouter = (routes) => {
-  const routeMap = new Map(
-    routes.map(({ pattern, agent, condition }) => [
-      pattern,
-      { agent, condition },
-    ])
-  );
+  const orderedRoutes = routes.map((route) => ({ ...route }));
 
   return {
     route: (message, context = {}) => {
-      for (const [pattern, { agent, condition }] of routeMap) {
+      for (const { pattern, agent, condition } of orderedRoutes) {
         const matches = typeof pattern === 'function'
           ? pattern(message, context)
           : pattern instanceof RegExp
-          ? pattern.test(message)
+          ? new RegExp(pattern).test(message)
           : message.includes(pattern);
 
         if (matches) {
@@ -101,7 +96,7 @@ export const createRouter = (routes) => {
     // Add a new route immutably
     withRoute: (pattern, agent, condition) =>
       createRouter([
-        ...routes,
+        ...orderedRoutes,
         { pattern, agent, condition },
       ]),
   };
@@ -112,7 +107,10 @@ export const createHandoffChain = (...agents) => {
   const agentMap = new Map(agents.map(agent => [agent.name, agent]));
 
   return {
-    process: async (initialMessage, context = {}) => {
+    process: async (initialMessage, context = {}, { maxHandoffs = 16 } = {}) => {
+      if (!Number.isSafeInteger(maxHandoffs) || maxHandoffs < 0) {
+        throw new RangeError('maxHandoffs must be a nonnegative integer');
+      }
       const history = [];
       let currentAgent = agents[0];
       let currentMessage = initialMessage;
@@ -136,6 +134,14 @@ export const createHandoffChain = (...agents) => {
           currentContext = { ...currentContext, ...result.context };
           const handoff = result.handoff;
           if (isDelegation(handoff)) {
+            if (history.length > maxHandoffs) {
+              return {
+                success: false,
+                error: `Handoff limit of ${maxHandoffs} reached`,
+                history: Object.freeze(history),
+                finalContext: Object.freeze(currentContext),
+              };
+            }
             const nextAgent = agentMap.get(handoff.targetAgent);
             if (!nextAgent) {
               return {

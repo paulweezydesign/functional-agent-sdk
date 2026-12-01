@@ -1,9 +1,31 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  combineAgents, createAgent, createGuardrail, createTracer, validators,
+  agentLens, combineAgents, createAgent, createGuardrail, createTracer, validators,
   completeHandoff, withAgentMiddleware, withGuardrails, withHandoffCapability, withOpenAI, withTracing,
 } from '../index.js';
+
+test('all agent lenses preserve execution, guards, tracing and custom methods', async () => {
+  const requests = [];
+  const client = { chat: { completions: { async create(request) {
+    requests.push(request);
+    return { choices: [{ message: { role: 'assistant', content: 'reply' } }] };
+  } } } };
+  const original = createAgent({ name: 'before' });
+  assert.equal((await original.withModel('m').withName('plain').process([])).agent, 'plain');
+  const tracer = createTracer({ logger: () => {} });
+  const custom = withAgentMiddleware(withOpenAI(original, client), (agent) => ({ identify: () => agent.name }));
+  const guarded = withGuardrails(withTracing(custom, tracer), createGuardrail({ inputValidator: validators.safeContent }));
+  const renamed = agentLens.name.set('after')(guarded);
+  const revised = agentLens.temperature.set(0)(agentLens.instructions.set('instructions')(renamed));
+  assert.equal(revised.identify(), 'after');
+  await assert.rejects(revised.process([{ content: 'hack' }]), /Input validation/);
+  assert.equal((await revised.process([])).agent, 'after');
+  assert.equal(requests[0].temperature, 0);
+  assert.equal(requests[0].messages[0].content, 'instructions');
+  assert.deepEqual(tracer.getTraces().map((event) => event.name), ['agent_after_start', 'agent_after_end']);
+  assert.equal(guarded.name, 'before');
+});
 
 test('immutable setters keep stacked wrappers and pass the updated settings to the executor', async () => {
   const requests = [];

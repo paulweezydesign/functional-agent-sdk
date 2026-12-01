@@ -4,6 +4,14 @@
  */
 
 import { withAgentMiddleware } from './agent.js';
+import { isCompletion } from './handoff.js';
+
+const guardedAgent = Symbol('guardedAgent');
+const streamingError = 'Guarded agents require process() so the complete output can be validated before delivery';
+
+export const assertCanStream = (agent) => {
+  if (agent[guardedAgent]) throw new Error(streamingError);
+};
 
 // Validation result types
 export const ValidationResult = {
@@ -111,7 +119,7 @@ export const validators = {
   
   pattern: (regex, message = 'Invalid format') => createValidator(
     (value) =>
-      regex.test(String(value))
+      new RegExp(regex).test(String(value))
         ? ValidationResult.valid(value)
         : ValidationResult.invalid(message, value),
     `pattern(${regex})`
@@ -162,24 +170,38 @@ export const validators = {
   ),
 };
 
+const inputChecks = (inputValidator, requestValidator, onError) => {
+  const report = (result) => {
+    if (!result.isValid) onError?.(result);
+    return result;
+  };
+  const checkText = (input) => report(inputValidator(input));
+  if (!requestValidator) return { validateInput: checkText };
+  return {
+    validateInput: (input) => {
+      const request = report(requestValidator([input]));
+      return request.isValid ? checkText(input) : request;
+    },
+    validateInputMessages: (messages, context) => {
+      const request = report(requestValidator(messages, context));
+      return request.isValid ? validateMessages(messages, checkText) : [{ index: 0, result: request }];
+    },
+  };
+};
+
 // Guardrail factory - creates a guardrail with input/output validators
 export const createGuardrail = ({
   name,
   inputValidator = () => ValidationResult.valid(true),
   outputValidator = () => ValidationResult.valid(true),
+  requestValidator = null,
   onInputError = null,
   onOutputError = null,
 }) => ({
   name,
   
   // Validate input
-  validateInput: (input) => {
-    const result = inputValidator(input);
-    if (!result.isValid && onInputError) {
-      onInputError(result);
-    }
-    return result;
-  },
+  ...inputChecks(inputValidator, requestValidator, onInputError),
   
   // Validate output
   validateOutput: (output) => {
@@ -192,6 +214,12 @@ export const createGuardrail = ({
   
   // Wrap a function with validation
   protect: (fn) => async (...args) => {
+    const request = requestValidator?.(args);
+    if (request && !request.isValid) {
+      const error = new Error('Input validation failed');
+      error.validationErrors = [{ index: 0, result: request }];
+      throw error;
+    }
     // Validate inputs
     const inputResults = args.map((arg, index) => ({
       index,
@@ -225,6 +253,7 @@ export const createGuardrail = ({
     createGuardrail({
       name,
       inputValidator: compose(inputValidator, newValidator),
+      requestValidator,
       outputValidator,
       onInputError,
       onOutputError,
@@ -235,6 +264,7 @@ export const createGuardrail = ({
       name,
       inputValidator,
       outputValidator: compose(outputValidator, newValidator),
+      requestValidator,
       onInputError,
       onOutputError,
     }),
@@ -242,7 +272,7 @@ export const createGuardrail = ({
 
 const messageText = (message) => {
   if (typeof message === 'string') return message;
-  const content = message?.content;
+  const content = Array.isArray(message) ? message : message?.content;
   if (Array.isArray(content)) {
     const parts = content
       .map((part) => part?.text ?? part?.refusal)
@@ -263,37 +293,49 @@ const validateMessages = (messages, validate) => {
   return failures;
 };
 
-// Higher-order function to apply guardrails to an agent
-export const withGuardrails = (agent, guardrail) => withAgentMiddleware(agent, (configured) => ({
-  process: async (messages, ...args) => {
-    const inputs = Array.isArray(messages) ? messages : [messages];
-    const invalidInputs = validateMessages(inputs, guardrail.validateInput);
-    if (invalidInputs.length) {
-      const error = new Error('Input validation failed');
-      error.validationErrors = invalidInputs;
-      throw error;
-    }
+// Charge request-level guards once, then check the text of each message.
+export const validateAgentInput = (guardrail, messages, context = {}) => {
+  const inputs = Array.isArray(messages) ? messages : [messages];
+  const failures = guardrail.validateInputMessages
+    ? guardrail.validateInputMessages(inputs, context)
+    : validateMessages(inputs, guardrail.validateInput);
+  if (failures.length) {
+    const error = new Error('Input validation failed');
+    error.validationErrors = failures;
+    throw error;
+  }
+  return inputs;
+};
 
-    const output = await configured.process(messages, ...args);
-    const transcript = Array.isArray(output?.messages) ? output.messages : [output];
-    const includesHistory = transcript.length >= inputs.length && inputs.every((message, index) => {
-      const returned = transcript[index];
-      return message === returned ||
-        (message?.role === returned?.role && messageText(message) === messageText(returned));
-    });
-    const replies = includesHistory ? transcript.slice(inputs.length) : transcript;
-    // A pass-through agent returns its last input as the answer.
-    const answers = replies.length ? replies : transcript.slice(-1);
-    const invalidOutputs = validateMessages(answers, guardrail.validateOutput);
-    if (invalidOutputs.length) {
-      const error = new Error('Output validation failed');
-      error.validationErrors = invalidOutputs.flatMap(({ result }) => result.errors);
-      error.output = output;
-      throw error;
-    }
-    return output;
-  },
-}));
+// Higher-order function to apply guardrails to an agent
+export const withGuardrails = (agent, guardrail) => {
+  if (typeof agent.stream === 'function') throw new Error(streamingError);
+  return withAgentMiddleware(agent, (configured) => ({
+    [guardedAgent]: true,
+    process: async (messages, ...args) => {
+      const inputs = validateAgentInput(guardrail, messages, args[0]);
+      const output = await configured.process(messages, ...args);
+      const transcript = Array.isArray(output?.messages) ? output.messages : [output];
+      const includesHistory = transcript.length >= inputs.length && inputs.every((message, index) => {
+        const returned = transcript[index];
+        return message === returned ||
+          (message?.role === returned?.role && messageText(message) === messageText(returned));
+      });
+      const replies = includesHistory ? transcript.slice(inputs.length) : transcript;
+      // A pass-through agent returns its last input as the answer.
+      const answers = replies.length ? replies : transcript.slice(-1);
+      const outputs = isCompletion(output?.handoff) ? [...answers, output.handoff.message] : answers;
+      const invalidOutputs = validateMessages(outputs, guardrail.validateOutput);
+      if (invalidOutputs.length) {
+        const error = new Error('Output validation failed');
+        error.validationErrors = invalidOutputs.flatMap(({ result }) => result.errors);
+        error.output = output;
+        throw error;
+      }
+      return output;
+    },
+  }));
+};
 
 // Create a guardrail chain - validates through multiple guardrails
 export const createGuardrailChain = (...guardrails) => ({
@@ -334,6 +376,15 @@ export const createGuardrailChain = (...guardrails) => ({
 // Utility to create conditional guardrails
 export const conditionalGuardrail = (condition, guardrail) => ({
   ...guardrail,
+  ...(guardrail.validateInputMessages && {
+    validateInputMessages: (messages, context) => {
+      const selected = messages.map((message) => {
+        const text = messageText(message);
+        return text != null && condition(text) ? message : undefined;
+      });
+      return selected.some((message) => message !== undefined) ? guardrail.validateInputMessages(selected, context) : [];
+    },
+  }),
   validateInput: (input) =>
     condition(input) ? guardrail.validateInput(input) : ValidationResult.valid(input),
   validateOutput: (output) =>
@@ -342,29 +393,24 @@ export const conditionalGuardrail = (condition, guardrail) => ({
 
 // Rate limiting guardrail
 export const createRateLimiter = (maxCalls, windowMs) => {
-  const calls = new Map();
+  if (!Number.isSafeInteger(maxCalls) || maxCalls < 0 || !Number.isFinite(windowMs) || windowMs <= 0) {
+    throw new RangeError('Expected a nonnegative maxCalls and a positive windowMs');
+  }
+  let calls = [];
   
   return createGuardrail({
     name: 'rateLimiter',
-    inputValidator: (input) => {
+    inputValidator: (input) => ValidationResult.valid(input),
+    requestValidator: () => {
       const now = Date.now();
-      const key = JSON.stringify(input);
-      const callTimes = calls.get(key) || [];
-      
-      // Remove old calls outside the window
-      const recentCalls = callTimes.filter(time => now - time < windowMs);
-      
-      if (recentCalls.length >= maxCalls) {
+      calls = calls.filter((time) => now - time < windowMs);
+      if (calls.length >= maxCalls) {
         return ValidationResult.invalid(
-          `Rate limit exceeded: ${maxCalls} calls per ${windowMs}ms`,
-          input
+          `Rate limit exceeded: ${maxCalls} calls per ${windowMs}ms`
         );
       }
-      
-      // Update calls
-      calls.set(key, [...recentCalls, now]);
-      
-      return ValidationResult.valid(input);
+      calls.push(now);
+      return ValidationResult.valid(true);
     },
   });
 };

@@ -7,11 +7,13 @@ import {
   createAgent,
   withAgentMiddleware,
   createHandoffChain,
+  withHandoffCapability,
   delegateTo,
   completeHandoff,
   createGuardrail,
   validators,
   withGuardrails,
+  validateAgentInput,
   createTracer,
   withTracing,
   createTool,
@@ -24,6 +26,7 @@ import {
   withOpenAI,
   createOpenAIClient,
 } from '../index.js';
+import { evaluateArithmetic } from './arithmetic.js';
 
 // Example 1: Multi-Agent Workflow with Handoffs
 const triageAgent = createAgent({
@@ -60,7 +63,7 @@ const createTriageHandoff = (message) => {
 
 // Create the handoff chain
 const workflowChain = createHandoffChain(
-  triageAgent,
+  withHandoffCapability(triageAgent, createTriageHandoff),
   technicalAgent,
   creativeAgent
 );
@@ -122,7 +125,7 @@ const toolRegistry = createToolRegistry([
     name: 'calculate',
     description: 'Perform calculations',
     parameters: { expression: { type: 'string', required: true } },
-    execute: async ({ expression }) => eval(expression),
+    execute: async ({ expression }) => evaluateArithmetic(expression),
   }),
 ]);
 
@@ -310,15 +313,17 @@ const withErrorRecovery = (fallbackAgent) => (baseAgent) => withAgentMiddleware(
 }));
 
 // Example 9: Complete Workflow with All Features
-async function runCompleteWorkflow() {
-  const client = createOpenAIClient();
+async function runCompleteWorkflow(
+  messages = [{ role: 'user', content: 'Can you help me debug this Python code?' }],
+  client = createOpenAIClient()
+) {
   
   // Create enhanced agents
   const enhancedTriage = pipe(
     (agent) => withOpenAI(agent, client),
     (agent) => withTracing(agent, tracer),
-    (agent) => withGuardrails(agent, safetyGuardrail),
-    (agent) => withErrorRecovery(creativeAgent)(agent)
+    withErrorRecovery(creativeAgent),
+    (agent) => withGuardrails(agent, safetyGuardrail)
   )(triageAgent);
   
   const enhancedTechnical = pipe(
@@ -335,9 +340,7 @@ async function runCompleteWorkflow() {
   });
   
   // Process a message through the workflow
-  const result = await enhancedTriage.process([
-    { role: 'user', content: 'Can you help me debug this Python code?' }
-  ]);
+  const result = await enhancedTriage.process(messages);
   
   // Analyze traces
   const traces = tracer.getTraces();
@@ -368,17 +371,21 @@ const createWorkflowBuilder = () => {
     
     build: () => async (input, context = {}) => {
       let current = input;
+      let currentContext = { ...context };
       
       for (const step of steps) {
-        if (step.type === 'agent' && step.condition(current, context)) {
-          current = await step.agent.process(current, context);
+        if (step.type === 'agent' && step.condition(current, currentContext)) {
+          const result = await step.agent.process(current?.messages ?? current, currentContext);
+          currentContext = { ...currentContext, ...result.context };
+          current = { ...result, context: currentContext };
         } else if (step.type === 'guardrail') {
-          const validation = step.guardrail.validateInput(current);
-          if (!validation.isValid) {
-            throw new Error(`Guardrail failed: ${validation.errors.join(', ')}`);
-          }
+          validateAgentInput(step.guardrail, current?.messages ?? current, currentContext);
         } else if (step.type === 'transform') {
           current = step.transform(current);
+          if (current?.context) {
+            currentContext = { ...currentContext, ...current.context };
+            current = { ...current, context: currentContext };
+          }
         }
       }
       

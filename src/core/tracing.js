@@ -4,6 +4,7 @@
  */
 
 import { withAgentMiddleware } from './agent.js';
+import { createHash } from 'node:crypto';
 
 // Trace event types
 export const TraceEventType = Object.freeze({
@@ -37,6 +38,7 @@ export const createTraceEvent = ({
 // Trace span for tracking hierarchical operations
 export const createSpan = (name, metadata = {}) => {
   const id = `span-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+  const traceId = metadata.traceId ?? (metadata.parentSpanId == null ? id : undefined);
   const startTime = Date.now();
   const events = [];
   
@@ -46,16 +48,17 @@ export const createSpan = (name, metadata = {}) => {
     
     // Add an event to this span
     addEvent: (event) => {
-      events.push({ ...event, parentId: id });
+      events.push({ ...event, parentId: id, traceId });
     },
     
     // Create a child span
     createChild: (childName, childMetadata = {}) =>
-      createSpan(childName, { ...childMetadata, parentSpanId: id }),
+      createSpan(childName, { ...childMetadata, parentSpanId: id, traceId }),
     
     // End the span and return summary
     end: (result = null, error = null) => ({
       id,
+      traceId,
       name,
       startTime,
       endTime: Date.now(),
@@ -73,19 +76,35 @@ export const createSpan = (name, metadata = {}) => {
 export const createTracer = (config = {}) => {
   const {
     enabled = true,
+    maxTraces = 1000,
     logger = console.log,
     filter = () => true,
     formatter = (event) => JSON.stringify(event, null, 2),
   } = config;
+  if (!Number.isSafeInteger(maxTraces) || maxTraces < 0) {
+    throw new RangeError('maxTraces must be a nonnegative integer');
+  }
   
   const traces = [];
 
-  // Log a trace event
+  // Keep synchronous callbacks synchronous, and contain rejected observer promises.
+  const whenReady = (value, next) => typeof value?.then === 'function'
+    ? Promise.resolve(value).then(next) : next(value);
   const trace = (event) => {
-    if (!enabled || !filter(event)) return;
-
-    traces.push(event);
-    logger(formatter(event));
+    if (!enabled) return;
+    try {
+      const pending = whenReady(filter(event), (accepted) => {
+        if (!accepted) return;
+        if (maxTraces > 0) {
+          if (traces.length === maxTraces) traces.shift();
+          traces.push(event);
+        }
+        return whenReady(formatter(event), logger);
+      });
+      if (typeof pending?.then === 'function') Promise.resolve(pending).catch(() => {});
+    } catch {
+      // Observability must not interrupt the operation being traced.
+    }
   };
 
   return {
@@ -103,23 +122,15 @@ export const createTracer = (config = {}) => {
       
       trace(startEvent);
       
+      let result;
       try {
-        const result = await fn(...args);
-        const endEvent = createTraceEvent({
-          type: TraceEventType.CUSTOM,
-          name: `${name}_end`,
-          data: { result },
-          metadata: { duration: Date.now() - startEvent.timestamp },
-        });
-        
-        trace(endEvent);
-        
-        return result;
+        result = await fn(...args);
       } catch (error) {
         const errorEvent = createTraceEvent({
           type: TraceEventType.ERROR,
+          parentId: startEvent.id,
           name: `${name}_error`,
-          data: { error: error.message },
+          data: { error: error?.message },
           metadata: { duration: Date.now() - startEvent.timestamp },
         });
         
@@ -127,6 +138,14 @@ export const createTracer = (config = {}) => {
         
         throw error;
       }
+      trace(createTraceEvent({
+        type: TraceEventType.CUSTOM,
+        parentId: startEvent.id,
+        name: `${name}_end`,
+        data: { result },
+        metadata: { duration: Date.now() - startEvent.timestamp },
+      }));
+      return result;
     },
     
     // Get all traces
@@ -143,16 +162,21 @@ export const createTracer = (config = {}) => {
 };
 
 // Middleware to add tracing to agents
-export const withTracing = (agent, tracer = createTracer()) =>
+export const withTracing = (agent, tracer = createTracer({ maxTraces: 0 })) =>
   withAgentMiddleware(agent, (configured) => ({
-    process: tracer.traced(`agent_${configured.name}`, configured.process),
+    process: tracer.traced(`agent_${configured.name}`, configured.process.bind(configured)),
   }));
 
 // Middleware to add tracing to tools
-export const withToolTracing = (tool, tracer = createTracer()) => ({
-  ...tool,
-  execute: tracer.traced(`tool_${tool.name}`, tool.execute),
-});
+export const withToolTracing = (tool, tracer = createTracer({ maxTraces: 0 })) => {
+  const wrapped = { ...tool, execute: tracer.traced(`tool_${tool.name}`, tool.execute.bind(tool)) };
+  for (const setter of ['withName', 'withValidator', 'withExecutor']) {
+    if (typeof tool[setter] === 'function') {
+      wrapped[setter] = (...args) => withToolTracing(tool[setter](...args), tracer);
+    }
+  }
+  return wrapped;
+};
 
 // Create a trace aggregator for analyzing traces
 export const createTraceAggregator = () => {
@@ -305,6 +329,51 @@ export const createPerformanceMonitor = () => {
   };
 };
 
+const wireId = (kind, id, length) => {
+  if (typeof id === 'string' && id.length === length && /^[0-9a-f]+$/i.test(id) && !/^0+$/.test(id)) {
+    return id.toLowerCase();
+  }
+  const hex = createHash('sha256').update(`${kind}:${id}`).digest('hex').slice(0, length);
+  return /^0+$/.test(hex) ? '1'.padStart(length, '0') : hex;
+};
+
+const nanoseconds = (ms) => BigInt(Math.trunc(ms)) * 1000000n +
+  BigInt(Math.round((ms - Math.trunc(ms)) * 1e6));
+
+const otlpSpans = (events) => {
+  const parents = new Map(events.map((event) => [event.id, event.parentId ?? event.metadata?.parentSpanId]));
+  const roots = new Map(events.filter((event) => event.traceId != null).map((event) => [event.id, event.traceId]));
+  const rootOf = (id) => {
+    let root = id;
+    const path = new Set();
+    while (parents.get(root) != null && !roots.has(root)) {
+      if (path.has(root)) throw new Error('Cyclic trace parent IDs');
+      path.add(root);
+      root = parents.get(root);
+    }
+    root = roots.get(root) ?? root;
+    for (const child of path) roots.set(child, root);
+    return root;
+  };
+  return events.map((event) => {
+    const parent = parents.get(event.id);
+    const start = nanoseconds(event.timestamp ?? event.startTime);
+    const end = event.endTime == null ? start + nanoseconds(event.metadata?.duration ?? 0) : nanoseconds(event.endTime);
+    return {
+      traceId: wireId('trace', rootOf(event.id), 32),
+      spanId: wireId('span', event.id, 16),
+      ...(parent != null && { parentSpanId: wireId('span', parent, 16) }),
+      name: event.name,
+      kind: 1, // SPAN_KIND_INTERNAL in OTLP JSON
+      startTimeUnixNano: start.toString(),
+      endTimeUnixNano: end.toString(),
+      attributes: Object.entries(event.data ?? {}).map(([key, value]) => ({
+        key, value: { stringValue: String(value) },
+      })),
+    };
+  });
+};
+
 // Trace exporter for different formats
 export const createTraceExporter = (format = 'json') => {
   const exporters = {
@@ -335,19 +404,7 @@ export const createTraceExporter = (format = 'json') => {
         },
         scopeSpans: [{
           scope: { name: 'agent-tracer' },
-          spans: traces.map(trace => ({
-            traceId: trace.id,
-            spanId: trace.id,
-            parentSpanId: trace.parentId,
-            name: trace.name,
-            kind: 'SPAN_KIND_INTERNAL',
-            startTimeUnixNano: trace.timestamp * 1000000,
-            endTimeUnixNano: (trace.timestamp + (trace.metadata?.duration || 0)) * 1000000,
-            attributes: Object.entries(trace.data || {}).map(([k, v]) => ({
-              key: k,
-              value: { stringValue: String(v) },
-            })),
-          })),
+          spans: otlpSpans(traces),
         }],
       }],
     }),

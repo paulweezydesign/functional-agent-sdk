@@ -4,6 +4,30 @@ import {
   completeHandoff, createHandoffChain, createRouter, delegateTo, withHandoffCapability,
 } from '../src/core/handoff.js';
 
+test('routing preserves duplicate pattern order and leaves RegExp state alone', () => {
+  for (const pattern of [/billing/g, /billing/y]) {
+    pattern.lastIndex = 3;
+    const router = createRouter([{ pattern, agent: 'vip', condition: (_, ctx) => ctx.vip }])
+      .withRoute(pattern, 'regular');
+    assert.equal(router.route('billing', { vip: true }).targetAgent, 'vip');
+    assert.equal(router.route('billing').targetAgent, 'regular');
+    assert.equal(router.route('billing', { vip: true }).targetAgent, 'vip');
+    assert.equal(pattern.lastIndex, 3);
+  }
+});
+
+test('the handoff budget stops self-delegation and cycles with their collected history', async () => {
+  const delegate = (name, to) => ({ name, process: () => ({ handoff: delegateTo(to, 'next') }) });
+  for (const agents of [[delegate('A', 'A')], [delegate('A', 'B'), delegate('B', 'A')]]) {
+    const chain = createHandoffChain(...agents);
+    const result = await chain.process('start', {}, { maxHandoffs: 2 });
+    assert.equal(result.success, false);
+    assert.match(result.error, /limit/);
+    assert.equal(result.history.length, 3);
+    assert.equal((await chain.process('start')).history.length, 17);
+  }
+});
+
 test('a router miss completes with the current answer after a single invocation', async () => {
   let calls = 0;
   const agent = withHandoffCapability({
