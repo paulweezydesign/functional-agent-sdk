@@ -1,0 +1,364 @@
+/**
+ * State Management Module
+ * Functional approach to immutable state management
+ */
+
+const pathKeys = (path) => {
+  const keys = Array.isArray(path) ? [...path] : path.split('.');
+  for (const key of keys) {
+    if ((typeof key !== 'string' && typeof key !== 'number') ||
+        key === '__proto__' || key === 'prototype' || key === 'constructor') {
+      throw new TypeError('Invalid state path segment');
+    }
+  }
+  return keys;
+};
+
+const setPath = (source, keys, value) => {
+  const copy = structuredClone(source);
+  let current = copy;
+  for (const key of keys.slice(0, -1)) {
+    if (!Object.hasOwn(current, key)) current[key] = {};
+    current = current[key];
+  }
+  current[keys.at(-1)] = value;
+  return copy;
+};
+
+// Create an immutable state container
+export const createState = (initialState = {}) => {
+  const state = structuredClone ? structuredClone(initialState) : JSON.parse(JSON.stringify(initialState));
+  
+  return Object.freeze({
+    // Get the current state
+    get: () => Object.freeze(structuredClone ? structuredClone(state) : JSON.parse(JSON.stringify(state))),
+    
+    // Create a new state with updates
+    update: (updates) => {
+      const newState = { ...state, ...updates };
+      return createState(newState);
+    },
+    
+    // Update a nested property using a path
+    setIn: (path, value) => createState(setPath(state, pathKeys(path), value)),
+    
+    // Get a nested property using a path
+    getIn: (path, defaultValue = undefined) => {
+      const pathArray = Array.isArray(path) ? path : path.split('.');
+      let current = state;
+      
+      for (const key of pathArray) {
+        if (current == null || !Object.hasOwn(current, key)) {
+          return defaultValue;
+        }
+        current = current[key];
+      }
+      
+      return structuredClone(current);
+    },
+    
+    // Merge deep updates
+    mergeDeep: (updates) => {
+      const merge = (target, source) => {
+        const result = { ...target };
+        
+        for (const key in source) {
+          if (source[key] && typeof source[key] === 'object' && !Array.isArray(source[key])) {
+            result[key] = merge(target[key] || {}, source[key]);
+          } else {
+            result[key] = source[key];
+          }
+        }
+        
+        return result;
+      };
+      
+      return createState(merge(state, updates));
+    },
+  });
+};
+
+// Create a state reducer
+export const createReducer = (reducer, initialState = {}) => {
+  let currentState = createState(initialState);
+  const listeners = new Set();
+  const subscribe = {
+    add: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    notify: (state, action) => {
+      for (const listener of listeners) {
+        listener(state, action);
+      }
+    },
+  };
+  
+  return {
+    // Get current state
+    getState: () => currentState.get(),
+    
+    // Dispatch an action
+    dispatch: (action) => {
+      const newStateData = reducer(currentState.get(), action);
+      currentState = createState(newStateData);
+      const state = currentState.get();
+      subscribe.notify(state, action);
+      return state;
+    },
+    
+    // Subscribe to state changes
+    subscribe,
+  };
+};
+
+// Lens utilities for immutable updates
+export const createLens = (getter, setter) => ({
+  get: getter,
+  set: setter,
+  
+  // Modify a value through the lens
+  modify: (fn) => (state) => setter(fn(getter(state)))(state),
+  
+  // Compose with another lens
+  compose: (otherLens) => createLens(
+    (state) => otherLens.get(getter(state)),
+    (value) => (state) => setter(otherLens.set(value)(getter(state)))(state)
+  ),
+});
+
+// Common lenses
+export const lenses = {
+  // Property lens
+  prop: (key) => createLens(
+    (obj) => obj[key],
+    (value) => (obj) => ({ ...obj, [key]: value })
+  ),
+  
+  // Path lens
+  path: (path) => {
+    const pathArray = pathKeys(path);
+    
+    return createLens(
+      (obj) => {
+        let current = obj;
+        for (const key of pathArray) {
+          if (current == null || !Object.hasOwn(current, key)) return undefined;
+          current = current[key];
+        }
+        return current;
+      },
+      (value) => (obj) => setPath(obj, pathArray, value)
+    );
+  },
+  
+  // Index lens for arrays
+  index: (i) => createLens(
+    (arr) => arr[i],
+    (value) => (arr) => {
+      const newArr = [...arr];
+      newArr[i] = value;
+      return newArr;
+    }
+  ),
+};
+
+// History management for undo/redo
+export const createHistory = (initialState, maxSize = 100) => {
+  const history = [initialState];
+  let currentIndex = 0;
+  
+  return {
+    // Get current state
+    current: () => history[currentIndex],
+    
+    // Push a new state
+    push: (state) => {
+      // Remove any states after current index (no redo after new change)
+      history.splice(currentIndex + 1);
+      
+      // Add new state
+      history.push(state);
+      
+      // Limit history size
+      if (history.length > maxSize) {
+        history.shift();
+      } else {
+        currentIndex++;
+      }
+      
+      return state;
+    },
+    
+    // Undo to previous state
+    undo: () => {
+      if (currentIndex > 0) {
+        currentIndex--;
+        return history[currentIndex];
+      }
+      return null;
+    },
+    
+    // Redo to next state
+    redo: () => {
+      if (currentIndex < history.length - 1) {
+        currentIndex++;
+        return history[currentIndex];
+      }
+      return null;
+    },
+    
+    // Check if can undo/redo
+    canUndo: () => currentIndex > 0,
+    canRedo: () => currentIndex < history.length - 1,
+    
+    // Get history info
+    getInfo: () => ({
+      size: history.length,
+      currentIndex,
+      canUndo: currentIndex > 0,
+      canRedo: currentIndex < history.length - 1,
+    }),
+  };
+};
+
+// State machine for agent workflows
+export const createStateMachine = (config) => {
+  const { initial, states, context = {} } = config;
+  let currentState = initial;
+  let currentContext = createState(context);
+  const allowedTransition = (event) => {
+    const transition = states[currentState]?.on?.[event.type];
+    if (transition?.guard && !transition.guard(currentContext.get(), event)) return null;
+    return transition;
+  };
+  
+  return {
+    // Get current state and context
+    getState: () => ({
+      state: currentState,
+      context: currentContext.get(),
+    }),
+    
+    // Transition to a new state
+    transition: (event) => {
+      const stateConfig = states[currentState];
+      if (!stateConfig) {
+        throw new Error(`Unknown state: ${currentState}`);
+      }
+      
+      const transition = allowedTransition(event);
+      if (!transition) {
+        return null; // No transition for this event
+      }
+      
+      // Determine next state
+      const nextState = typeof transition === 'string' 
+        ? transition 
+        : transition.target;
+      
+      // Execute actions if any
+      if (transition.actions) {
+        for (const action of transition.actions) {
+          const newContext = action(currentContext.get(), event);
+          if (newContext !== undefined) currentContext = createState(newContext);
+        }
+      }
+      
+      // Exit current state
+      if (stateConfig.exit) {
+        stateConfig.exit(currentContext.get(), event);
+      }
+      
+      // Update state
+      currentState = nextState;
+      
+      // Enter new state
+      const newStateConfig = states[nextState];
+      if (newStateConfig?.entry) {
+        const newContext = newStateConfig.entry(currentContext.get(), event);
+        if (newContext !== undefined) {
+          currentContext = createState(newContext);
+        }
+      }
+      
+      return {
+        state: currentState,
+        context: currentContext.get(),
+      };
+    },
+    
+    // Check if can transition
+    can: (event) => Boolean(allowedTransition(event)),
+  };
+};
+
+// Memoization for expensive computations
+export const memoize = (fn, keyFn = (...args) => JSON.stringify(args)) => {
+  const cache = new Map();
+  
+  const memoized = (...args) => {
+    const key = keyFn(...args);
+    
+    if (cache.has(key)) {
+      return cache.get(key);
+    }
+    
+    const result = fn(...args);
+    cache.set(key, result);
+    
+    return result;
+  };
+  
+  // Add cache management methods
+  memoized.clear = () => cache.clear();
+  memoized.delete = (key) => cache.delete(key);
+  memoized.has = (key) => cache.has(key);
+  memoized.size = () => cache.size;
+  
+  return memoized;
+};
+
+// Selector for derived state
+export const createSelector = (...args) => {
+  const selectors = args.slice(0, -1);
+  const combiner = args[args.length - 1];
+  
+  const memoizedCombiner = memoize(combiner);
+  
+  return (state) => {
+    const values = selectors.map(selector => selector(state));
+    return memoizedCombiner(...values);
+  };
+};
+
+// Immutable update helpers
+export const updateHelpers = {
+  // Set a value
+  set: (path, value) => (state) => 
+    lenses.path(path).set(value)(state),
+  
+  // Update with a function
+  update: (path, fn) => (state) =>
+    lenses.path(path).modify(fn)(state),
+  
+  // Push to array
+  push: (path, ...values) => (state) =>
+    lenses.path(path).modify(arr => [...(arr || []), ...values])(state),
+  
+  // Remove from array
+  filter: (path, predicate) => (state) =>
+    lenses.path(path).modify(arr => (arr || []).filter(predicate))(state),
+  
+  // Toggle boolean
+  toggle: (path) => (state) =>
+    lenses.path(path).modify(val => !val)(state),
+  
+  // Increment/decrement
+  increment: (path, amount = 1) => (state) =>
+    lenses.path(path).modify(val => (val || 0) + amount)(state),
+  
+  // Merge objects
+  merge: (path, updates) => (state) =>
+    lenses.path(path).modify(obj => ({ ...(obj || {}), ...updates }))(state),
+};
